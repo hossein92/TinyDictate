@@ -1,336 +1,410 @@
 import AppKit
-import AVFoundation
-import ServiceManagement
+import SwiftUI
 
-// MARK: - Floating status pill (never takes focus)
-
-final class HUD {
-    private let panel: NSPanel
-    private let label = NSTextField(labelWithString: "")
-    private let dot = NSView()
-
-    init() {
-        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 240, height: 40),
-                        styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
-        panel.level = .statusBar
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.ignoresMouseEvents = true
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-
-        let bg = NSVisualEffectView(frame: panel.contentRect(forFrameRect: panel.frame))
-        bg.material = .hudWindow
-        bg.state = .active
-        bg.blendingMode = .behindWindow
-        bg.wantsLayer = true
-        bg.layer?.cornerRadius = 20
-        bg.layer?.masksToBounds = true
-        panel.contentView = bg
-
-        dot.wantsLayer = true
-        dot.layer?.cornerRadius = 6
-        dot.frame = NSRect(x: 16, y: 14, width: 12, height: 12)
-        bg.addSubview(dot)
-
-        label.font = .systemFont(ofSize: 14, weight: .medium)
-        label.textColor = .labelColor
-        label.frame = NSRect(x: 36, y: 10, width: 196, height: 20)
-        bg.addSubview(label)
-    }
-
-    func show(_ text: String, color: NSColor) {
-        label.stringValue = text
-        dot.layer?.backgroundColor = color.cgColor
-        dot.alphaValue = 1
-        if let screen = NSScreen.main {
-            let f = screen.visibleFrame
-            panel.setFrameOrigin(NSPoint(x: f.midX - panel.frame.width / 2, y: f.minY + 80))
-        }
-        panel.orderFrontRegardless()
-    }
-
-    func level(_ v: Float) {
-        // Pulse the dot with the microphone level.
-        dot.alphaValue = CGFloat(0.35 + min(1, Double(v) * 4) * 0.65)
-    }
-
-    func hide() { panel.orderOut(nil) }
-}
-
-// MARK: - App
-
-final class AppDelegate: NSObject, NSApplicationDelegate {
-    enum State { case idle, recording, transcribing }
-
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
+    private let hotkey = DoubleCommandMonitor()
     private let recorder = AudioRecorder()
-    private var transcriber: Transcriber!
-    private var hotkey: HotkeyMonitor!
-    private let hud = HUD()
-    private let work = DispatchQueue(label: "tinydictate.asr", qos: .userInitiated)
-    private var state: State = .idle { didSet { updateIcon() } }
-    private var maxTimer: Timer?
-    private let defaults = UserDefaults.standard
+    private let hud = HUDController()
+    private var settingsWindow: NSWindow?
+    private let store = ModelStore.shared
+    private let engine = ASREngine.shared
 
-    private var mode: Transcriber.LanguageMode {
-        get { Transcriber.LanguageMode(rawValue: defaults.string(forKey: "mode") ?? "") ?? .auto }
-        set { defaults.set(newValue.rawValue, forKey: "mode") }
-    }
-    private var triggerKey: TriggerKey {
-        get { TriggerKey(rawValue: defaults.string(forKey: "key") ?? "") ?? .command }
-        set { defaults.set(newValue.rawValue, forKey: "key") }
-    }
-    private var tapInterval: Double {
-        get { let v = defaults.double(forKey: "interval"); return v > 0 ? v : 0.4 }
-        set { defaults.set(newValue, forKey: "interval") }
-    }
-    private var sounds: Bool {
-        get { defaults.object(forKey: "sounds") as? Bool ?? true }
-        set { defaults.set(newValue, forKey: "sounds") }
-    }
+    private enum State { case idle, recording, processing }
+    private var state = State.idle { didSet { updateIcon() } }
+    private var recordingLang = ""
+    private var recordingStart = Date()
 
-    func applicationDidFinishLaunching(_ n: Notification) {
-        let modelsDir = Bundle.main.resourceURL!.appendingPathComponent("models")
-        transcriber = Transcriber(modelsDir: modelsDir)
-
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        Prefs.register()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        let menu = NSMenu()
+        menu.delegate = self
+        statusItem.menu = menu
         updateIcon()
-        rebuildMenu()
 
-        hotkey = HotkeyMonitor(key: triggerKey, interval: tapInterval)
-        hotkey.onDoubleTap = { [weak self] in DispatchQueue.main.async { self?.toggle() } }
-        hotkey.onEscape = { [weak self] in DispatchQueue.main.async { self?.cancel() } }
+        hotkey.onDoubleTap = { [weak self] in self?.toggle() }
         hotkey.start()
+        escape.onEscape = { [weak self] in self?.cancel() }
 
-        recorder.onLevel = { [weak self] v in DispatchQueue.main.async { self?.hud.level(v) } }
+        if !TextInserter.isTrusted { TextInserter.askForAccessibility() }
+        AudioRecorder.requestPermission { _ in }
 
-        // Permissions: Accessibility (global hotkey + paste) and Microphone.
-        if !TextInserter.isTrusted(prompt: true) {
-            waitForAccessibility()
+        Task {
+            await store.refreshCatalogIfNeeded()
+            if store.installedCodes.isEmpty { openSettings() } else { preloadCurrent() }
         }
-        AVCaptureDevice.requestAccess(for: .audio) { _ in }
-
-        let m = mode
-        work.async { [transcriber] in transcriber?.preload(mode: m) }
-    }
-
-    /// Global key monitors only work once Accessibility is granted; re-arm them when it is.
-    private func waitForAccessibility() {
-        Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] t in
-            if TextInserter.isTrusted(prompt: false) {
-                t.invalidate()
-                self?.hotkey.start()
-                self?.rebuildMenu()
-            }
-        }
-    }
-
-    // MARK: Recording flow
-
-    private func toggle() {
-        switch state {
-        case .idle: startRecording()
-        case .recording: stopAndTranscribe()
-        case .transcribing: break
-        }
-    }
-
-    private func startRecording() {
-        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
-            AVCaptureDevice.requestAccess(for: .audio) { ok in
-                DispatchQueue.main.async { if ok { self.startRecording() } else { self.showMicAlert() } }
-            }
-            return
-        }
-        do {
-            try recorder.start()
-        } catch {
-            flash(error.localizedDescription)
-            return
-        }
-        if sounds { NSSound(named: "Tink")?.play() }
-        state = .recording
-        hud.show("در حال گوش دادن…  (\(mode == .auto ? "خودکار" : mode.title))", color: .systemRed)
-        maxTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: false) { [weak self] _ in self?.stopAndTranscribe() }
-    }
-
-    private func stopAndTranscribe() {
-        maxTimer?.invalidate()
-        let pcm = recorder.stop()
-        if sounds { NSSound(named: "Pop")?.play() }
-        state = .transcribing
-        hud.show("در حال تبدیل به متن…", color: .systemOrange)
-        let m = mode
-        work.async { [weak self] in
-            guard let self else { return }
-            let result = Result { try self.transcriber.transcribe(pcm, mode: m) }
-            DispatchQueue.main.async {
-                self.state = .idle
-                switch result {
-                case .success(let text) where !text.isEmpty:
-                    self.hud.hide()
-                    TextInserter.insert(text)
-                case .success:
-                    self.flash("صدایی شنیده نشد")
-                case .failure(let e):
-                    self.flash(e.localizedDescription)
-                }
-            }
-        }
-    }
-
-    private func cancel() {
-        guard state == .recording else { return }
-        maxTimer?.invalidate()
-        recorder.stop()
-        state = .idle
-        flash("لغو شد")
-    }
-
-    private func flash(_ text: String) {
-        hud.show(text, color: .systemGray)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            if self?.state == .idle { self?.hud.hide() }
-        }
-    }
-
-    private func showMicAlert() {
-        let a = NSAlert()
-        a.messageText = "دسترسی میکروفون لازم است"
-        a.informativeText = "در System Settings › Privacy & Security › Microphone، TinyDictate را فعال کنید."
-        a.runModal()
     }
 
     // MARK: Menu
 
-    private func updateIcon() {
-        let name: String
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
         switch state {
-        case .idle: name = "mic"
-        case .recording: name = "mic.fill"
-        case .transcribing: name = "ellipsis.circle"
-        }
-        let img = NSImage(systemSymbolName: name, accessibilityDescription: "TinyDictate")
-        img?.isTemplate = state != .recording
-        statusItem?.button?.image = state == .recording
-            ? img?.withSymbolConfiguration(.init(paletteColors: [.systemRed]))
-            : img
-    }
-
-    private func rebuildMenu() {
-        let menu = NSMenu()
-        let trusted = TextInserter.isTrusted(prompt: false)
-
-        let hint = NSMenuItem(title: "برای شروع/پایان: دوبار \(triggerKey.title)", action: nil, keyEquivalent: "")
-        hint.isEnabled = false
-        menu.addItem(hint)
-        let esc = NSMenuItem(title: "Esc: لغو ضبط", action: nil, keyEquivalent: "")
-        esc.isEnabled = false
-        menu.addItem(esc)
-        if !trusted {
-            menu.addItem(item("⚠️ دسترسی Accessibility را بدهید…", #selector(openAccessibility)))
+        case .idle:
+            menu.addItem(item("Start Dictation   ⌘ ⌘", #selector(toggleFromMenu)))
+        case .recording:
+            menu.addItem(item("Stop & Insert   ⌘ ⌘", #selector(toggleFromMenu)))
+            menu.addItem(item("Cancel", #selector(cancel)))
+        case .processing:
+            let i = NSMenuItem(title: "Transcribing…", action: nil, keyEquivalent: ""); i.isEnabled = false
+            menu.addItem(i)
+            menu.addItem(item("Cancel", #selector(cancel)))
         }
         menu.addItem(.separator())
-
-        // Language
-        let langMenu = NSMenu()
-        for m in Transcriber.LanguageMode.allCases {
-            let it = item(m.title, #selector(pickLanguage(_:)))
-            it.representedObject = m.rawValue
-            it.state = m == mode ? .on : .off
-            langMenu.addItem(it)
+        let lang = UserDefaults.standard.string(forKey: Prefs.language) ?? "auto"
+        let li = NSMenuItem(title: "Language: " + (lang == "auto" ? "Auto-detect" : LangNames.full(lang)),
+                            action: nil, keyEquivalent: "")
+        li.isEnabled = false
+        menu.addItem(li)
+        if !TextInserter.isTrusted {
+            menu.addItem(item("⚠︎ Grant Accessibility access…", #selector(grantAX)))
         }
-        let langItem = NSMenuItem(title: "زبان", action: nil, keyEquivalent: "")
-        langItem.submenu = langMenu
-        menu.addItem(langItem)
-
-        // Trigger key
-        let keyMenu = NSMenu()
-        for k in TriggerKey.allCases {
-            let it = item(k.title, #selector(pickKey(_:)))
-            it.representedObject = k.rawValue
-            it.state = k == triggerKey ? .on : .off
-            keyMenu.addItem(it)
-        }
-        let keyItem = NSMenuItem(title: "کلید میان‌بر (دوبار زدن)", action: nil, keyEquivalent: "")
-        keyItem.submenu = keyMenu
-        menu.addItem(keyItem)
-
-        // Double-tap speed
-        let speedMenu = NSMenu()
-        for (title, v) in [("سریع (۰٫۳ ثانیه)", 0.3), ("معمولی (۰٫۴ ثانیه)", 0.4), ("آرام (۰٫۶ ثانیه)", 0.6)] {
-            let it = item(title, #selector(pickSpeed(_:)))
-            it.representedObject = v
-            it.state = abs(v - tapInterval) < 0.01 ? .on : .off
-            speedMenu.addItem(it)
-        }
-        let speedItem = NSMenuItem(title: "سرعت دوبار زدن", action: nil, keyEquivalent: "")
-        speedItem.submenu = speedMenu
-        menu.addItem(speedItem)
-
-        let snd = item("صدای شروع/پایان", #selector(toggleSounds))
-        snd.state = sounds ? .on : .off
-        menu.addItem(snd)
-
-        let login = item("اجرا هنگام ورود به مک", #selector(toggleLogin))
-        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
-        menu.addItem(login)
-
+        menu.addItem(item("Settings…", #selector(openSettings), key: ","))
         menu.addItem(.separator())
-        menu.addItem(item("خروج", #selector(quit), key: "q"))
-        statusItem.menu = menu
+        menu.addItem(item("Quit TinyDictate", #selector(quit), key: "q"))
     }
 
     private func item(_ title: String, _ sel: Selector, key: String = "") -> NSMenuItem {
-        let it = NSMenuItem(title: title, action: sel, keyEquivalent: key)
-        it.target = self
-        return it
+        let i = NSMenuItem(title: title, action: sel, keyEquivalent: key)
+        i.target = self
+        return i
     }
 
-    @objc private func pickLanguage(_ s: NSMenuItem) {
-        guard let raw = s.representedObject as? String, let m = Transcriber.LanguageMode(rawValue: raw) else { return }
-        mode = m
-        rebuildMenu()
-        work.async { [transcriber] in transcriber?.preload(mode: m) }
-    }
-
-    @objc private func pickKey(_ s: NSMenuItem) {
-        guard let raw = s.representedObject as? String, let k = TriggerKey(rawValue: raw) else { return }
-        triggerKey = k
-        hotkey.key = k
-        rebuildMenu()
-    }
-
-    @objc private func pickSpeed(_ s: NSMenuItem) {
-        guard let v = s.representedObject as? Double else { return }
-        tapInterval = v
-        hotkey.interval = v
-        rebuildMenu()
-    }
-
-    @objc private func toggleSounds() { sounds.toggle(); rebuildMenu() }
-
-    @objc private func toggleLogin() {
-        do {
-            if SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister() }
-            else { try SMAppService.mainApp.register() }
-        } catch {
-            flash("ناموفق: اپ را به پوشه Applications ببرید")
-        }
-        rebuildMenu()
-    }
-
-    @objc private func openAccessibility() {
-        _ = TextInserter.isTrusted(prompt: true)
+    @objc private func toggleFromMenu() { toggle() }
+    @objc private func quit() { NSApp.terminate(nil) }
+    @objc private func grantAX() {
+        TextInserter.askForAccessibility()
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
     }
 
-    @objc private func quit() { NSApp.terminate(nil) }
+    @objc func openSettings() {
+        if settingsWindow == nil {
+            let w = NSWindow(contentViewController: NSHostingController(rootView: SettingsView()))
+            w.title = "TinyDictate Settings"
+            w.styleMask = [.titled, .closable, .miniaturizable]
+            w.isReleasedWhenClosed = false
+            w.center()
+            settingsWindow = w
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    private var iconTimer: Timer?
+    private var lastIconKey = ""
+    private var doneUntil = Date.distantPast
+
+    /// Animates the character in the menu bar. Idle: a monochrome template that blinks now and then;
+    /// recording: colored, ears moving with the voice; transcribing: eyes looking around.
+    private func updateIcon() {
+        if iconTimer == nil {
+            iconTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 12, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.renderIcon() }
+            }
+        }
+        renderIcon()
+    }
+
+    private func renderIcon() {
+        guard let button = statusItem?.button else { return }
+        let t = Date().timeIntervalSinceReferenceDate
+        let pose: AvatarPose
+        let palette: AvatarPalette
+        switch state {
+        case .idle where Date() < doneUntil:
+            pose = AvatarPose(ears: 0.85, eyes: .happy, mouth: .smile); palette = .template
+        case .idle:
+            var p = AvatarPose()
+            p.eyes = t.truncatingRemainder(dividingBy: 4.3) < 0.15 ? .closed : .open
+            pose = p; palette = .template
+        case .recording:
+            var p = AvatarPose.animated(.listening, t: t, level: CGFloat(hud.model.level), look: .zero, moodStart: 0)
+            p.hop = 0
+            pose = p; palette = .color
+        case .processing:
+            var p = AvatarPose.animated(.thinking, t: t, level: 0, look: .zero, moodStart: 0)
+            p.look.x = (p.look.x * 2).rounded() / 2   // fewer distinct frames
+            pose = p; palette = .template
+        }
+        // Only redraw when the picture actually changes.
+        let key = "\(AvatarCharacter.current.rawValue)|\(palette)|\(pose.eyes)|\(pose.mouth)|\(Int(pose.ears * 20))|\(Int(pose.earWiggle * 6))|\(pose.look.x)"
+        guard key != lastIconKey else { return }
+        lastIconKey = key
+        let character = AvatarCharacter.current
+        let img: NSImage?
+        if character == .mochi {
+            // Mochi keeps his own colors in the menu bar.
+            let mochiState: BotState
+            var eye: EyeShape? = nil
+            switch state {
+            case .idle where Date() < doneUntil: mochiState = .idle; eye = .happy
+            case .idle: mochiState = .idle; eye = pose.eyes == .closed ? .closed : nil
+            case .recording: mochiState = .idle; eye = pose.earWiggle > 0.2 ? .wide : .pill
+            case .processing: mochiState = .thinking
+            }
+            img = MochiStillImage.image(state: mochiState, eye: eye, lookX: pose.look.x * 0.4, points: 22)
+        } else {
+            img = AvatarImage.image(pose, palette: palette, character: character, points: 20)
+        }
+        img?.accessibilityDescription = "TinyDictate"
+        button.image = img
+    }
+
+    // MARK: Language
+
+    /// The code to record in: the user's pick, or the last dictation's language for auto-detect.
+    private func startLanguage() -> String? {
+        let installed = store.installedCodes
+        let pref = UserDefaults.standard.string(forKey: Prefs.language) ?? "auto"
+        if pref != "auto", installed.contains(pref) { return pref }
+        let candidates = autoCandidates()
+        if let last = UserDefaults.standard.string(forKey: Prefs.lastLanguage), candidates.contains(last) { return last }
+        return candidates.first
+    }
+
+    /// One code per downloaded base language (its saved variant), user's languages first.
+    private func autoCandidates() -> [String] {
+        let installed = Set(store.installedCodes)
+        return store.languageRows.compactMap { r -> String? in
+            let c = Prefs.variant(for: r.base, default: r.codes[0])
+            return installed.contains(c) ? c : r.codes.first(where: installed.contains)
+        }
+    }
+
+    private func paths(for code: String) -> ModelPaths? {
+        guard let e = store.entry(for: code), let asr = store.localPath(for: e),
+              let vad = store.helperPath(.vad) else { return nil }
+        return ModelPaths(asr: asr, vad: vad, par: store.helperPath(.par))
+    }
+
+    private func preloadCurrent() {
+        if let l = startLanguage(), let p = paths(for: l) { engine.preload(p) }
+    }
+
+    // MARK: Dictation
+
+    func toggle() {
+        switch state {
+        case .idle: start()
+        case .recording: finish()
+        case .processing: break
+        }
+    }
+
+    private func start() {
+        guard let lang = startLanguage(), let p = paths(for: lang) else {
+            showError("Download a language first (Settings → Languages).")
+            openSettings()
+            return
+        }
+        AudioRecorder.requestPermission { [weak self] ok in
+            guard let self else { return }
+            guard ok else {
+                self.showError("Microphone access is off (System Settings → Privacy → Microphone).")
+                return
+            }
+            self.beginRecording(lang: lang, paths: p)
+        }
+    }
+
+    private func beginRecording(lang: String, paths p: ModelPaths) {
+        recordingLang = lang
+        let live = UserDefaults.standard.bool(forKey: Prefs.livePreview)
+        hud.model.phase = .listening
+        hud.model.text = ""
+        hud.model.language = LangNames.full(lang)
+        hud.show()
+
+        // The live session always runs: its words are how we know the user is still speaking
+        // (background noise makes no words, so it doesn't keep the recording open).
+        let eng = engine
+        DispatchQueue.global(qos: .userInitiated).async {
+            do { try eng.startLive(p, lang: lang) } catch { NSLog("live session: \(error)") }
+        }
+        lastSpeechText = ""
+        heardSpeech = false
+        recorder.onChunk = { [weak self] samples in
+            self?.engine.pushLive(samples) { text in
+                DispatchQueue.main.async { self?.liveTextChanged(text, show: live) }
+            }
+        }
+        recorder.onLevel = { [weak self] l in DispatchQueue.main.async { self?.hud.model.level = l } }
+
+        do {
+            try recorder.start()
+            recordingStart = Date()
+            lastSpeechAt = Date()
+            state = .recording
+            escape.start()
+            silenceTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.checkSilence() }
+            }
+        } catch {
+            engine.cancelLive()
+            showError(error.localizedDescription)
+        }
+    }
+
+    // MARK: Silence & cancel
+
+    private let escape = EscapeInterceptor()
+    private var silenceTimer: Timer?
+    private var lastSpeechAt = Date()
+    private var lastSpeechText = ""
+    private var heardSpeech = false
+    /// Bumped on cancel so a transcription still running is thrown away.
+    private var generation = 0
+
+    private func liveTextChanged(_ text: String, show: Bool) {
+        guard state == .recording else { return }
+        if show { hud.model.text = text }
+        // A pause makes the model append "..." to the open sentence: that's not new speech.
+        let core = text.trimmingCharacters(in: CharacterSet(charactersIn: " .…\n"))
+        if core != lastSpeechText, !core.isEmpty {
+            lastSpeechText = core
+            lastSpeechAt = Date()
+            heardSpeech = true
+        }
+    }
+
+    private func checkSilence() {
+        guard state == .recording, UserDefaults.standard.bool(forKey: Prefs.autoStop) else { return }
+        let silence = UserDefaults.standard.double(forKey: Prefs.silenceSeconds)
+        let quiet = Date().timeIntervalSince(lastSpeechAt)
+        if heardSpeech && quiet >= silence {
+            finish()
+        } else if !heardSpeech && quiet >= max(8, silence * 3) {
+            // Nothing said at all: give up quietly.
+            cancel()
+        }
+    }
+
+    private func stopListening() {
+        silenceTimer?.invalidate()
+        silenceTimer = nil
+        escape.stop()
+    }
+
+    @objc private func cancel() {
+        switch state {
+        case .recording:
+            stopListening()
+            _ = recorder.stop()
+            engine.cancelLive()
+        case .processing:
+            escape.stop()
+            generation += 1
+        case .idle:
+            return
+        }
+        state = .idle
+        hud.model.phase = .cancelled
+        hud.model.text = ""
+        hud.hide(after: 0.7)
+    }
+
+    private func finish() {
+        stopListening()
+        let samples = recorder.stop()
+        engine.cancelLive()
+        guard samples.count > 16000 / 3 else { state = .idle; hud.hide(); return }
+        escape.start()   // Esc still cancels while transcribing
+        let gen = generation
+
+        state = .processing
+        hud.model.phase = .processing
+        hud.show()
+
+        let pref = UserDefaults.standard.string(forKey: Prefs.language) ?? "auto"
+        let candidates = autoCandidates()
+        let fallback = recordingLang
+        let lidPath = store.helperPath(.lid), vadPath = store.helperPath(.vad)
+        var pathsByCode: [String: ModelPaths] = [:]
+        for c in Set(candidates + [fallback]) { pathsByCode[c] = paths(for: c) }
+        let eng = engine
+
+        Task.detached(priority: .userInitiated) {
+            var lang = fallback
+            var sure = pref != "auto"
+            if pref == "auto", candidates.count > 1, let lid = lidPath, let vad = vadPath,
+               let (code, p) = eng.detect(samples, candidates: candidates, lidPath: lid, vadPath: vad) {
+                // Thresholds from INTEGRATION.md: take the guess from 0.4, remember it only when sure.
+                let match = candidates.first { normCode($0) == normCode(code) } ?? code
+                if p >= 0.4 { lang = match }
+                sure = p >= 0.6
+            }
+            let finalLang = lang, isSure = sure
+            let paths: ModelPaths? = await MainActor.run { pathsByCode[finalLang] ?? self.paths(for: finalLang) }
+            let result: Result<String, Error>
+            if let paths {
+                result = Result { try eng.transcribe(samples, paths, lang: finalLang) }
+            } else {
+                result = .failure(ASRError.load("no model for \(finalLang)"))
+            }
+            await MainActor.run {
+                guard self.generation == gen else { return }   // cancelled with Esc
+                self.deliver(result, lang: finalLang, remember: isSure)
+            }
+        }
+    }
+
+    private func deliver(_ result: Result<String, Error>, lang: String, remember: Bool) {
+        escape.stop()
+        state = .idle
+        switch result {
+        case .success(let text):
+            if pref(Prefs.language) == "auto" && remember {
+                UserDefaults.standard.set(lang, forKey: Prefs.lastLanguage)
+            }
+            hud.model.language = LangNames.full(lang)
+            guard !text.isEmpty else {
+                hud.model.phase = .error
+                hud.model.text = "No speech recognized."
+                hud.hide(after: 1.5)
+                return
+            }
+            hud.model.phase = .done
+            hud.model.text = text
+            doneUntil = Date().addingTimeInterval(1.5)
+            hud.hide(after: 1.2)
+            if UserDefaults.standard.bool(forKey: Prefs.paste) {
+                TextInserter.insert(text, restoreClipboard: UserDefaults.standard.bool(forKey: Prefs.restoreClipboard))
+            } else {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+            }
+        case .failure(let e):
+            showError(e.localizedDescription)
+        }
+    }
+
+    private func pref(_ key: String) -> String { UserDefaults.standard.string(forKey: key) ?? "" }
+
+    private func showError(_ msg: String) {
+        state = .idle
+        hud.model.phase = .error
+        hud.model.text = msg
+        hud.model.language = ""
+        hud.show()
+        hud.hide(after: 3)
+    }
 }
 
-let app = NSApplication.shared
-let delegate = AppDelegate()
-app.delegate = delegate
-app.setActivationPolicy(.accessory)
-app.run()
+MainActor.assumeIsolated {
+    // Build-time helpers: render the app icon / a preview sheet of every pose, then exit.
+    let args = CommandLine.arguments
+    if let i = args.firstIndex(of: "--render-icon"), i + 1 < args.count {
+        exit(AvatarImage.writeAppIcon(to: URL(fileURLWithPath: args[i + 1])) ? 0 : 1)
+    }
+    if let i = args.firstIndex(of: "--render-preview"), i + 1 < args.count {
+        exit(AvatarPreview.write(to: URL(fileURLWithPath: args[i + 1])) ? 0 : 1)
+    }
+
+    let app = NSApplication.shared
+    let delegate = AppDelegate()
+    app.delegate = delegate
+    app.setActivationPolicy(.accessory)
+    withExtendedLifetime(delegate) { app.run() }
+}
