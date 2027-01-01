@@ -1,0 +1,7 @@
+build/
+vendor/
+models/
+include/tinyasr.h
+include/tinylid.h
+*.zip
+.DS_Store
